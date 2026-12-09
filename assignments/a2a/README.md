@@ -57,6 +57,12 @@ Chạy tay: `python shipping_agent.py` rồi mở `http://127.0.0.1:9101/.well-k
 1. "Không tìm thấy vận đơn" là `FAILED` hay `REJECTED`? Còn "yêu cầu hoàn tiền gửi nhầm cho agent vận chuyển"? Agent gọi tới nên xử lý hai trường hợp này khác nhau thế nào?
 2. Vì sao artifact cần data part JSON, không chỉ một câu văn?
 
+**Trả lời**
+1. - "Không tìm thấy vận đơn" là `FAILED`: yêu cầu đúng việc của agent (tra vận đơn), chỉ là thực thi không ra kết quả vì dữ liệu không có. Agent gọi tới có thể kiểm tra lại mã, thử lại sau, hoặc hỏi khách mã khác.
+   - "Hoàn tiền gửi nhầm cho agent vận chuyển" là `REJECTED`: việc nằm ngoài skill, agent không nhận. Retry cùng agent vô ích; agent gọi tới phải đổi đích, tức tra lại registry/router để tìm agent có skill phù hợp (vd `refund.request`).
+   - Tóm lại `FAILED` → xử lý lỗi/hỏi lại người dùng/retry có điều kiện; `REJECTED` → định tuyến lại, không retry.
+2. Agent gọi tới thường là chương trình khác (hoặc LLM cần dữ liệu có cấu trúc), không phải người đọc. Data part `{tracking_id, status, location, eta}` cho phép đọc trường trực tiếp, không phải parse câu văn tự nhiên (dễ sai, đổi cách diễn đạt là vỡ), có thể validate theo schema và chuyển tiếp cho agent thứ ba. Text part vẫn giữ để người đọc hoặc chat UI hiển thị. Hai part cùng một artifact phục vụ hai kiểu người nhận.
+
 ---
 
 ## A2 — Task nhiều lượt & huỷ task (20 điểm)
@@ -84,6 +90,12 @@ Task kết thúc (xong, lỗi, huỷ) thì xoá session của nó.
 **Câu hỏi thảo luận**
 1. Session đang nằm trong RAM của executor. Chuyện gì xảy ra khi agent restart, hoặc chạy 2 replica sau load balancer? (Bài C giải quyết một nửa vấn đề này.)
 2. Vì sao "nhập sai ngày" để task ở `INPUT_REQUIRED` thay vì `FAILED` ngay?
+
+**Trả lời**
+1. - Restart: dict session trong RAM mất sạch. Task vẫn có thể còn ở task store nhưng agent không còn nhớ đang hỏi ngày cho mã nào, số lần sai là bao nhiêu. Lượt trả lời tiếp theo bị coi như lượt đầu (hoặc lỗi), và khách phải bắt đầu lại.
+   - 2 replica sau load balancer: lượt 1 vào replica A (lưu session ở A), lượt 2 round-robin sang replica B không có session → hỏng. Nếu dùng sticky session thì replica chết là mất, và scale-in cũng mất.
+   - Hướng sửa: đưa session ra kho dùng chung và bền (SQLite/Postgres/Redis) khoá theo `task.id`, cộng task store dùng chung. Bài C làm đúng nửa này (task store + pending lưu DB), nhưng SQLite file cục bộ chỉ đủ cho một node; chạy nhiều replica cần DB chia sẻ và xử lý tranh chấp khi hai replica cùng nhận một task.
+2. Nhập sai định dạng là lỗi **có thể sửa được**, không phải lỗi của agent hay của việc. Hội thoại nhiều lượt tồn tại để hỏi lại. `FAILED` là trạng thái cuối, SDK từ chối mọi tin nhắn tiếp theo, khách phải mở task mới và nhập lại từ đầu. Vì vậy cho thử lại trong giới hạn (`MAX_ATTEMPTS`) rồi mới `FAILED`: vừa thân thiện, vừa chặn vòng lặp vô hạn.
 
 ---
 
@@ -120,3 +132,9 @@ Chạy agent mẫu bằng tay: `python fixture_agents.py refund-agent 9201`.
 1. Trong production, danh sách URL của registry nằm ở đâu, ai được đăng ký agent vào đó? Liên hệ với admission gate của MCP gateway (4b).
 2. Nếu hai agent cùng cung cấp `shipping.track` (v1 và v2), router nên chọn thế nào thay vì báo lỗi?
 3. Vì sao `reply` phải đi theo `task_owner` mà không tìm lại theo skill?
+
+**Trả lời**
+1. - Registry thường là một dịch vụ/repo cấu hình do platform team quản lý (config trong Git, service discovery, hoặc bảng trong DB), không phải danh sách hard-code trong từng agent. Agent card chỉ là tự khai báo, nên cần cổng kiểm duyệt trước khi vào danh sách.
+   - Tương tự admission gate của MCP gateway (4b): chỉ agent đã qua review (chủ sở hữu rõ, endpoint dùng TLS/auth, skill không trùng, đã quét bảo mật) mới được đăng ký, có thể kèm ký số/allowlist và thu hồi được. Nếu không, một agent giả mạo khai skill `refund.request` sẽ hút việc nhạy cảm.
+2. Không nên báo lỗi cứng. Các cách: (a) chọn theo `version` mới nhất hoặc theo phiên bản client yêu cầu (nêu version trong yêu cầu hoặc tag `v2`); (b) ưu tiên theo trọng số/canary (vd 10% sang v2), health và độ trễ; (c) fallback sang bản còn lại nếu bản chính không sống. Cần quy tắc tất định và ghi log để dễ gỡ lỗi. Trong bài này lỗi `DuplicateSkillError` là cố ý, để phát hiện xung đột sớm khi chưa có chính sách chọn.
+3. Task có trạng thái nằm ở **đúng agent đã tạo ra nó** (task id, session, kết quả trung gian). Tìm lại theo skill có thể rơi vào agent khác (v2, hoặc replica khác, hoặc agent mới đăng ký) vốn không biết task này, nên trả `TaskNotFound` hoặc tệ hơn là bắt đầu một việc mới ngoài ý muốn (vd hoàn tiền lần hai). Đó là task affinity: lượt trả lời phải về cùng agent, cùng task.
