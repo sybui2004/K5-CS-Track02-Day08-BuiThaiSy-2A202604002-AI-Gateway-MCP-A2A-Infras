@@ -43,3 +43,13 @@ file DB vẫn còn (đã có trong `.gitignore`).
 1. Sau bài này agent đã sống qua restart. Nó đã chạy được **2 replica** sau load balancer chưa? Còn thiếu gì?
 2. Trạng thái chờ duyệt đang nằm ở hai nơi (task store của A2A và bảng `pending_approvals`). Có cách nào chỉ dùng một nơi? Đánh đổi là gì?
 3. Nếu bên trong agent là một graph LangGraph (R3), bạn nối `task_id` của A2A với `thread_id` của LangGraph thế nào?
+
+### Trả lời
+
+1. Chưa. Còn thiếu:
+   - **Kho dùng chung**: SQLite là file cục bộ của một node; hai replica cần DB chia sẻ (Postgres...) cho cả task store lẫn `pending_approvals`.
+   - **Tranh chấp**: hai replica cùng nhận `approve` cho một task có thể cùng hoàn tiền. Cần khoá/CAS khi chuyển trạng thái, hoặc dựa hoàn toàn vào idempotency key (đã có nhưng cần ledger/đối soát như R2 vì API chỉ nhớ key 24h).
+   - **Trạng thái trong RAM còn lại**: các lượt đang thực thi (`execute` chạy dở trên replica chết), hàng đợi sự kiện/streaming không được chuyển sang replica khác; cần cơ chế nhận lại task mồ côi (lease/heartbeat).
+   - **Agent Card/URL**: card trỏ tới URL của load balancer, không phải của từng replica; health check và graceful shutdown để deploy không cắt giữa chừng.
+2. Có thể, bằng cách chỉ giữ ở task store: lưu `order_id`/`amount` vào metadata của task (hoặc trong tin nhắn trạng thái `INPUT_REQUIRED`) rồi đọc lại khi nhận `approve`. Lợi: một nguồn sự thật, không lệch trạng thái giữa hai nơi, không phải ghi hai bảng nhất quán. Đánh đổi: trộn dữ liệu nghiệp vụ vào lược đồ/định dạng của SDK (phụ thuộc phiên bản SDK, khó truy vấn "mọi khoản đang chờ duyệt", khó báo cáo và dọn dẹp), còn bảng riêng cho phép index, query, kiểm toán và độc lập với cách SDK serialize. Ngược lại, giữ hai nơi cần ghi cùng transaction hoặc chấp nhận có thể lệch (có task mà không có pending, hoặc ngược lại), nên cần đối soát.
+3. Dùng ánh xạ tất định, không cần bảng tra: `thread_id = task.id` (hoặc `f"{tenant}:{task.id}"` để khỏi đụng giữa các bên, giống `thread_config` ở R3). Lượt đầu tạo graph chạy tới `interrupt()` thì task chuyển `INPUT_REQUIRED`; lượt `approve`/`reject` đến cùng `task.id` nên gọi `graph.invoke(Command(resume=quyết_định), config)` với `thread_id` đó. Checkpoint của LangGraph (SqliteSaver/Postgres) giữ trạng thái graph, task store của A2A giữ trạng thái giao thức, hai bên cùng khoá theo một id. Idempotency key khi hoàn tiền dùng chính `"<thread_id>:refund"` nên cũng trùng với `task.id`. Khi graph kết thúc thì map kết quả sang trạng thái A2A: `refunded` → `COMPLETED`, `rejected` → `REJECTED`, `invalid` → `FAILED`/`REJECTED` tuỳ ngữ nghĩa.

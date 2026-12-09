@@ -7,3 +7,5 @@ venv/
 .adk/
 *.db
 **/.DS_Store
+.claude
+handoff/
